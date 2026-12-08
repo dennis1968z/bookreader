@@ -196,6 +196,62 @@ def sb_delete(book_id: str) -> bool:
         return False
 
 
+# ─── Vocabulary (生词表) ──────────────────────────────────────────────────────
+VOCAB_SETUP_SQL = (
+    'CREATE TABLE IF NOT EXISTS vocab (\n'
+    '  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),\n'
+    '  book_id text NOT NULL,\n'
+    '  book_title text,\n'
+    '  word text NOT NULL,\n'
+    '  explanation text,\n'
+    '  context text,\n'
+    '  created_at timestamptz NOT NULL DEFAULT now()\n'
+    ');\n'
+    'CREATE INDEX IF NOT EXISTS vocab_book_time ON vocab (book_id, created_at DESC);'
+)
+
+def sb_vocab_save(book_id: str, book_title: str, word: str,
+                  explanation: str, context: str) -> bool:
+    if not _sb_ok():
+        return False
+    try:
+        # 同一本书里再次查同一个词：删旧记录再插入，让它回到列表最前面，而不是重复堆积
+        _http.delete(f'{_SB_URL}/rest/v1/vocab', headers=_sb_hdrs(),
+                     params={'book_id': f'eq.{book_id}', 'word': f'eq.{word}'}, timeout=8)
+        r = _http.post(
+            f'{_SB_URL}/rest/v1/vocab',
+            headers={**_sb_hdrs(), 'Prefer': 'return=minimal'},
+            json={'book_id': book_id, 'book_title': book_title, 'word': word,
+                  'explanation': explanation, 'context': context[:300]},
+            timeout=8,
+        )
+        return r.status_code in (200, 201)
+    except Exception:
+        return False
+
+def sb_vocab_list(book_id=None):
+    """Return (rows, error). error is None / 'not_configured' / 'table_missing' / message."""
+    if not _sb_ok():
+        return None, 'not_configured'
+    params = {'select': 'id,book_id,book_title,word,explanation,context,created_at',
+              'order': 'created_at.desc', 'limit': '1000'}
+    if book_id:
+        params['book_id'] = f'eq.{book_id}'
+    try:
+        r = _http.get(f'{_SB_URL}/rest/v1/vocab', headers=_sb_hdrs(), params=params, timeout=10)
+    except Exception as e:
+        return None, str(e)
+    if r.status_code == 200:
+        return r.json(), None
+    try:
+        d = r.json()
+    except Exception:
+        d = {}
+    if d.get('code') in ('PGRST205', '42P01'):
+        return None, 'table_missing'
+    return None, d.get('message') or f'HTTP {r.status_code}'
+
+
 # ─── Language detection ───────────────────────────────────────────────────────
 
 def detect_lang(text: str) -> str:
@@ -727,7 +783,24 @@ def explain():
         explanation = _call_oci_explain(word, context, lang)
     except Exception as e:
         return jsonify({'error': str(e)}), 500
-    return jsonify({'explanation': explanation})
+    book_id = (body.get('book_id') or '').strip()
+    saved = False
+    if book_id and explanation:
+        saved = sb_vocab_save(book_id, (body.get('book_title') or '')[:200],
+                              word, explanation, context)
+    return jsonify({'explanation': explanation, 'saved': saved})
+
+
+@app.route('/vocab')
+def vocab_list():
+    rows, err = sb_vocab_list(request.args.get('book_id') or None)
+    if err == 'table_missing':
+        return jsonify({'error': 'table_missing', 'sql': VOCAB_SETUP_SQL}), 503
+    if err == 'not_configured':
+        return jsonify({'error': '云端存储未配置'}), 503
+    if err:
+        return jsonify({'error': err}), 502
+    return jsonify(rows)
 
 
 if __name__ == '__main__':

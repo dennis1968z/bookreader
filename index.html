@@ -157,6 +157,18 @@ body.read #content{padding:76px 24px 108px;cursor:pointer}
 .exp-err{color:#e05252;font-size:13px}
 .exp-hint{margin-top:14px;font-size:11px;color:var(--muted);text-align:center}
 
+/* ── Vocabulary list ── */
+.vb-count{font-size:12px;color:var(--muted);font-weight:400;margin-left:6px}
+.vb-item{padding:12px 2px;border-bottom:1px solid var(--border)}
+.vb-item:last-child{border-bottom:none}
+.vb-head{display:flex;align-items:baseline;gap:10px}
+.vb-word{font-family:var(--serif);font-size:18px;font-weight:700;color:var(--accent)}
+.vb-time{font-size:11px;color:var(--muted);margin-left:auto;flex-shrink:0}
+.vb-book{font-size:11px;color:var(--muted);margin-top:2px}
+.vb-exp{font-size:13px;line-height:1.7;color:var(--text);margin-top:6px;white-space:pre-wrap}
+.vb-ctx{font-size:12px;line-height:1.6;color:var(--muted);margin-top:4px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.vb-empty{text-align:center;color:var(--muted);font-size:13px;line-height:1.7;padding:28px 12px}
+
 /* ══ FLOATING OVERLAY ═══════════════════════════════════════ */
 .ctrl-layer{
   position:fixed;inset:0;z-index:50;
@@ -264,12 +276,14 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:13px;heigh
         <h1>我的书架</h1>
         <button class="lib-refresh" onclick="renderLibrary()" title="刷新">↻</button>
         <button class="lib-add" onclick="fInput.click()">＋ 添加书籍</button>
+        <button class="lib-refresh" onclick="vocabOpen('all')" title="全部生词">📒</button>
         <button class="lib-bpan" id="bpBtn" onclick="bpOpen()" title="百度网盘">☁</button>
       </div>
       <!-- Reader header row -->
       <div class="row-read gone" id="rowRead">
         <button class="back-btn" onclick="goLibrary()">← 书架</button>
         <div class="book-name-ctrl" id="bookName"></div>
+        <button class="back-btn" onclick="vocabOpen('book')" title="本书生词">📒 生词</button>
         <select id="vsel" title="声音"></select>
       </div>
     </div>
@@ -300,7 +314,19 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:13px;heigh
   <div class="exp-sheet" onclick="closeExplainPopup()">
     <div class="exp-word" id="expWord"></div>
     <div class="exp-body" id="expBody"></div>
-    <div class="exp-hint">点击任意处关闭并继续朗读</div>
+    <div class="exp-hint" id="expHint">点击任意处关闭并继续朗读</div>
+  </div>
+</div>
+
+<!-- ══ VOCABULARY LIST ══════════════════════════════════ -->
+<div class="bp-backdrop gone" id="vbBackdrop" onclick="if(event.target===this)vocabClose()">
+  <div class="bp-modal">
+    <div class="bp-modal-head">
+      <span>📒</span>
+      <h2><span id="vbTitle">生词表</span><span class="vb-count" id="vbCount"></span></h2>
+      <button class="bp-close" onclick="vocabClose()">×</button>
+    </div>
+    <div class="bp-body" id="vbBody"></div>
   </div>
 </div>
 
@@ -845,8 +871,11 @@ function onWordLongPress(wordEl){
   openExplainPopup(word,context)
 }
 
+let _expTok=0
 async function openExplainPopup(word,context){
+  const tok=++_expTok
   document.getElementById('expWord').textContent=word
+  document.getElementById('expHint').textContent='点击任意处关闭并继续朗读'
   document.getElementById('expBody').innerHTML='<div class="exp-loading"><div class="spin" style="width:20px;height:20px;border-width:2px"></div> 解释中…</div>'
   document.getElementById('expBackdrop').classList.remove('gone')
 
@@ -868,11 +897,15 @@ async function openExplainPopup(word,context){
   // 拿解释
   try{
     const r=await fetch('/explain',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({word,context,lang:S.lang})})
+      body:JSON.stringify({word,context,lang:S.lang,book_id:S.bookId,
+        book_title:document.getElementById('bookName').textContent})})
     const d=await r.json()
+    if(tok!==_expTok) return
     if(d.error) throw new Error(d.error)
     document.getElementById('expBody').textContent=d.explanation||'（没有解释）'
+    if(d.saved) document.getElementById('expHint').textContent='已记入生词表 · 点击任意处关闭并继续朗读'
   }catch(e){
+    if(tok!==_expTok) return
     document.getElementById('expBody').innerHTML=`<div class="exp-err">解释失败：${esc(e.message)}</div>`
   }
 }
@@ -882,6 +915,61 @@ function closeExplainPopup(){
   if(_expAudioSrc){try{_expAudioSrc.stop()}catch{};_expAudioSrc=null}
   if(_explainWasPlaying) resumePlayback()
   _explainWasPlaying=false
+}
+
+// ════════════════════════════════════════════════════════
+//  Vocabulary list — 'book' (reader: this book) / 'all' (library)
+// ════════════════════════════════════════════════════════
+function fmtTime(iso){
+  const d=new Date(iso)
+  if(isNaN(d)) return ''
+  const p=n=>String(n).padStart(2,'0')
+  const md=`${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+  return d.getFullYear()===new Date().getFullYear()?md:`${d.getFullYear()}-${md}`
+}
+
+async function vocabOpen(scope){
+  const isBook=scope==='book'&&!!S.bookId
+  document.getElementById('vbTitle').textContent=isBook?'本书生词':'全部生词'
+  document.getElementById('vbCount').textContent=''
+  const body=document.getElementById('vbBody')
+  body.innerHTML='<div class="bp-loading"><div class="spin" style="width:24px;height:24px;border-width:2px"></div> 加载中…</div>'
+  document.getElementById('vbBackdrop').classList.remove('gone')
+  try{
+    const r=await fetch('/vocab'+(isBook?'?book_id='+encodeURIComponent(S.bookId):''))
+    const d=await r.json()
+    if(d.error==='table_missing'){
+      body.innerHTML=`<div class="bp-setup">⚠ 生词表还没建表，请在 Supabase 后台 SQL Editor 执行一次：<code>${esc(d.sql)}</code></div>`
+      return
+    }
+    if(d.error) throw new Error(d.error)
+    vocabRender(d,isBook)
+  }catch(e){
+    body.innerHTML=`<div class="bp-err">❌ ${esc(e.message)}</div>`
+  }
+}
+
+function vocabRender(rows,isBook){
+  const body=document.getElementById('vbBody')
+  document.getElementById('vbCount').textContent=rows.length?`(${rows.length})`:''
+  if(!rows.length){
+    body.innerHTML=`<div class="vb-empty">${isBook?'这本书还没有生词<br>阅读时长按字词即可查询并自动记录':'还没有生词<br>阅读时长按字词即可查询并自动记录'}</div>`
+    return
+  }
+  body.innerHTML=rows.map(v=>`
+    <div class="vb-item">
+      <div class="vb-head">
+        <span class="vb-word">${esc(v.word)}</span>
+        <span class="vb-time">${esc(fmtTime(v.created_at))}</span>
+      </div>
+      ${isBook?'':`<div class="vb-book">《${esc(v.book_title||'未知书籍')}》</div>`}
+      <div class="vb-exp">${esc(v.explanation||'')}</div>
+      ${v.context?`<div class="vb-ctx">${esc(v.context)}</div>`:''}
+    </div>`).join('')
+}
+
+function vocabClose(){
+  document.getElementById('vbBackdrop').classList.add('gone')
 }
 let _tt=0
 function toast(msg,dur=2500){
