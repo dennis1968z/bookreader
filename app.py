@@ -9,6 +9,101 @@ import requests as _http
 app = Flask(__name__)
 
 
+# ─── OCI Grok 4.7 (单词解释用，和合成/朗读无关) ─────────────────────────────────
+# 支持本地文件 + 云端环境变量双模式（和 helth/pdf_reader_demo 同一套模式）：
+# 本地开发读已有的 ~/.oci/config；Render 部署时从环境变量动态写出配置+私钥文件。
+# 任何一步失败都不让整个 app 崩掉——解释功能本来就是可选项，其它朗读功能不依赖它。
+
+def _load_oci_cfg():
+    oci_dir  = os.path.expanduser('~/.oci')
+    cfg_path = os.path.join(oci_dir, 'config')
+    key_path = os.path.join(oci_dir, 'oci_api_key.pem')
+
+    if os.environ.get('OCI_TENANCY'):
+        key_content = os.environ.get('OCI_PRIVATE_KEY', '').strip()
+        if not key_content:
+            raise RuntimeError('OCI_PRIVATE_KEY env var is empty')
+        if not key_content.startswith('-----'):
+            key_content = base64.b64decode(key_content).decode('utf-8')
+        key_content = key_content.replace('\r\n', '\n').replace('\r', '\n')
+
+        os.makedirs(oci_dir, exist_ok=True)
+        with open(key_path, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(key_content)
+        os.chmod(key_path, 0o600)
+
+        user        = os.environ['OCI_USER']
+        fingerprint = os.environ['OCI_FINGERPRINT']
+        tenancy     = os.environ['OCI_TENANCY']
+        region      = os.environ.get('OCI_REGION', 'us-chicago-1')
+        with open(cfg_path, 'w', encoding='utf-8') as f:
+            f.write(f'[DEFAULT]\nuser={user}\nfingerprint={fingerprint}\n'
+                    f'tenancy={tenancy}\nregion={region}\nkey_file={key_path}\n')
+
+    if not os.path.exists(cfg_path):
+        raise RuntimeError('OCI credentials not found (local ~/.oci/config or cloud env vars)')
+
+    import oci as _oci
+    return _oci.config.from_file(cfg_path, 'DEFAULT')
+
+
+try:
+    _OCI_CFG = _load_oci_cfg()
+except Exception as _e:
+    _OCI_CFG = None
+    print(f'[book-reader] OCI not configured, /explain will be unavailable: {_e}')
+
+_GROK_MODEL = os.environ.get('GROK_MODEL', 'xai.grok-4.7')
+# xai.grok-4.7 不接受 reasoning_effort="none"（实测400："This model does not
+# support `reasoning_effort` value `none`."），MINIMAL 是能用的最低档。
+_EXPLAIN_REASONING_EFFORT = os.environ.get('EXPLAIN_REASONING_EFFORT', 'MINIMAL')
+
+
+def _call_oci_explain(word: str, context: str, lang: str) -> str:
+    import oci.generative_ai_inference
+    import oci.generative_ai_inference.models as M
+
+    # 不信任 ~/.oci/config 里的 region 字段——xai.grok-4.7 的 on-demand serving
+    # 目前只在 us-chicago-1，config 文件默认region可能是别的（如ap-singapore-2），
+    # 踩过的坑见 pdf_reader_demo / fitness_coach 同类项目。
+    region = os.environ.get('OCI_REGION', 'us-chicago-1')
+    client = oci.generative_ai_inference.GenerativeAiInferenceClient(
+        config=_OCI_CFG,
+        service_endpoint=f'https://inference.generativeai.{region}.oci.oraclecloud.com',
+    )
+    prompt = (
+        f'你是贴心的读书词典助手。读者正在读一段文字，长按了其中的「{word}」，'
+        f'请直接给出简短解释，不要寒暄、不要重复问题、不要加「解释：」这类前缀。\n'
+        f'要求：\n'
+        f'1. 先给读音（中文字给拼音，英文词给音标或朗读提示）\n'
+        f'2. 用1-2句话解释含义——如果上下文里是特殊/引申用法，优先解释这个用法对应的含义\n'
+        f'3. 如果能帮助理解，补一个简短例句，没必要就不加\n'
+        f'4. 全部用中文输出，总长控制在80字以内\n\n'
+        f'上下文（供参考，不用逐句复述）：{context[:300]}\n\n'
+        f'请解释：「{word}」'
+    )
+    chat_req = M.GenericChatRequest(
+        messages=[M.UserMessage(content=[M.TextContent(text=prompt)])],
+        api_format=M.BaseChatRequest.API_FORMAT_GENERIC,
+        temperature=0.3, max_tokens=300, is_stream=False,
+    )
+    if _EXPLAIN_REASONING_EFFORT:
+        chat_req.reasoning_effort = _EXPLAIN_REASONING_EFFORT
+    detail = M.ChatDetails(
+        compartment_id=_OCI_CFG['tenancy'],
+        serving_mode=M.OnDemandServingMode(model_id=_GROK_MODEL),
+        chat_request=chat_req,
+    )
+    resp = client.chat(detail)
+    choices = resp.data.chat_response.choices
+    if not choices:
+        return ''
+    content = choices[0].message.content
+    if isinstance(content, list):
+        return ''.join(getattr(p, 'text', '') for p in content)
+    return str(content)
+
+
 # ─── Supabase helpers ─────────────────────────────────────────────────────────
 _SB_URL = os.environ.get('SUPABASE_URL', '').rstrip('/')
 _SB_KEY = os.environ.get('SUPABASE_SERVICE_KEY', '')
@@ -616,6 +711,23 @@ def synthesize():
             'Access-Control-Expose-Headers': 'X-Timings',
         }
     )
+
+
+@app.route('/explain', methods=['POST'])
+def explain():
+    if _OCI_CFG is None:
+        return jsonify({'error': 'OCI 未配置，解释功能不可用'}), 503
+    body = request.json or {}
+    word = (body.get('word') or '').strip()
+    context = body.get('context') or ''
+    lang = body.get('lang') or 'z'
+    if not word:
+        return jsonify({'error': 'empty word'}), 400
+    try:
+        explanation = _call_oci_explain(word, context, lang)
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+    return jsonify({'explanation': explanation})
 
 
 if __name__ == '__main__':

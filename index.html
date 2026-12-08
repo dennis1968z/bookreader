@@ -138,6 +138,24 @@ body.read #content{padding:76px 24px 108px;cursor:pointer}
 .para-body{line-height:inherit}
 .sent{display:inline;border-radius:3px;padding:1px 0;transition:background .15s,box-shadow .15s}
 .sent.hl{background:var(--sent-hl);box-shadow:inset 0 -2px 0 var(--sent-line)}
+.word{
+  -webkit-touch-callout:none;-webkit-user-select:none;user-select:none;
+  touch-action:manipulation;border-radius:3px;transition:background .1s
+}
+.word.pressing{background:var(--sent-hl)}
+
+/* ── Word explain popup (bottom sheet) ── */
+.exp-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:600;display:flex;align-items:flex-end;justify-content:center}
+.exp-sheet{
+  width:100%;max-width:520px;background:var(--surf);border:1px solid var(--border);
+  border-radius:16px 16px 0 0;padding:20px 22px 28px;cursor:pointer;
+  box-shadow:0 -8px 30px rgba(0,0,0,.4);
+}
+.exp-word{font-family:var(--serif);font-size:22px;font-weight:700;color:var(--accent);margin-bottom:10px}
+.exp-body{font-size:14px;line-height:1.7;color:var(--text);min-height:24px;white-space:pre-wrap}
+.exp-loading{display:flex;align-items:center;gap:10px;color:var(--muted);font-size:13px}
+.exp-err{color:#e05252;font-size:13px}
+.exp-hint{margin-top:14px;font-size:11px;color:var(--muted);text-align:center}
 
 /* ══ FLOATING OVERLAY ═══════════════════════════════════════ */
 .ctrl-layer{
@@ -277,6 +295,15 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:13px;heigh
   </div>
 </div>
 
+<!-- ══ WORD EXPLAIN POPUP ═══════════════════════════════ -->
+<div class="exp-backdrop gone" id="expBackdrop" onclick="closeExplainPopup()">
+  <div class="exp-sheet" onclick="closeExplainPopup()">
+    <div class="exp-word" id="expWord"></div>
+    <div class="exp-body" id="expBody"></div>
+    <div class="exp-hint">点击任意处关闭并继续朗读</div>
+  </div>
+</div>
+
 <!-- ══ BAIDU PAN MODAL ══════════════════════════════════ -->
 <div class="bp-backdrop gone" id="bpBackdrop" onclick="bpClickOutside(event)">
   <div class="bp-modal" onclick="event.stopPropagation()">
@@ -384,6 +411,7 @@ function hideCtrl(){
 
 // Tap text area → toggle overlay (reader mode only)
 document.getElementById('content').addEventListener('click',e=>{
+  if(_suppressClick){_suppressClick=false;return}
   if(_mode!=='read') return
   if(e.target.closest('.ctrl-layer')) return
   const layer=document.getElementById('ctrlLayer')
@@ -585,8 +613,8 @@ function renderList(){
   S.paras.forEach((txt,i)=>{
     const d=document.createElement('div')
     d.className='para';d.id='p'+i
-    d.innerHTML=`<div class="para-idx">${i+1}</div><div class="para-body">${esc(txt)}</div>`
-    d.onclick=()=>{stopAll();playCurrent(i)}
+    d.innerHTML=`<div class="para-idx">${i+1}</div><div class="para-body">${wrapWords(txt,S.lang)}</div>`
+    d.onclick=()=>{if(_suppressClick)return;stopAll();playCurrent(i)}
     list.appendChild(d)
   })
   updateProg()
@@ -595,7 +623,7 @@ function renderList(){
 function restoreParaBody(idx){
   if(idx<0||idx>=S.paras.length) return
   const body=document.querySelector('#p'+idx+' .para-body')
-  if(body) body.innerHTML=esc(S.paras[idx])
+  if(body) body.innerHTML=wrapWords(S.paras[idx],S.lang)
 }
 
 function fetchPara(idx){
@@ -655,8 +683,8 @@ function renderWordsInPara(paraIdx,timings){
   const body=document.querySelector('#p'+paraIdx+' .para-body')
   if(!body) return
   body.innerHTML=timings.length
-    ?timings.map((t,i)=>`<span class="sent" id="s${i}">${esc(t.text)}</span>`).join('')
-    :esc(S.paras[paraIdx])
+    ?timings.map((t,i)=>`<span class="sent" id="s${i}">${wrapWords(t.text,S.lang)}</span>`).join('')
+    :wrapWords(S.paras[paraIdx],S.lang)
 }
 
 function onParaEnded(){
@@ -677,14 +705,23 @@ function stopAll(clearCache=true){
   showCtrl()
 }
 
-function togglePlay(){
-  if(S.playing){
-    S.ctx&&S.ctx.suspend()
-    S.playing=false;cancelAnimationFrame(S.raf);setBtn('play');clearHl()
-    showCtrl()
-  }else if(S.ctx&&S.ctx.state==='suspended'&&S.sources.length>0){
+function pausePlayback(){
+  if(!S.playing) return
+  S.ctx&&S.ctx.suspend()
+  S.playing=false;cancelAnimationFrame(S.raf);setBtn('play');clearHl()
+  showCtrl()
+}
+function resumePlayback(){
+  if(S.ctx&&S.ctx.state==='suspended'&&S.sources.length>0){
     S.ctx.resume();S.playing=true;setBtn('pause');startRaf()
     showCtrl(true)
+  }
+}
+function togglePlay(){
+  if(S.playing){
+    pausePlayback()
+  }else if(S.ctx&&S.ctx.state==='suspended'&&S.sources.length>0){
+    resumePlayback()
   }else{
     playCurrent(S.paraIdx>=0?S.paraIdx:0)
   }
@@ -743,6 +780,109 @@ function setBtn(mode){
 function showOv(msg){document.getElementById('ovMsg').textContent=msg;document.getElementById('ov').classList.remove('gone')}
 function hideOv(){document.getElementById('ov').classList.add('gone')}
 function esc(s){return(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
+
+// ════════════════════════════════════════════════════════
+//  Word wrapping (for long-press → explain) + long-press detection
+// ════════════════════════════════════════════════════════
+function wrapWords(text,lang){
+  text=text||''
+  // 中文：连续的字母/数字算一个词，每个汉字单独算一个词；英文：连续字母/数字/撇号算一个词
+  const re=lang==='z' ? /[A-Za-z0-9]+|[一-鿿]/g : /[A-Za-z0-9']+/g
+  let out='',last=0,m
+  while((m=re.exec(text))){
+    if(m.index>last) out+=esc(text.slice(last,m.index))
+    out+=`<span class="word" data-w="${esc(m[0])}">${esc(m[0])}</span>`
+    last=m.index+m[0].length
+  }
+  out+=esc(text.slice(last))
+  return out
+}
+
+let _suppressClick=false
+let _pressTimer=0,_pressWordEl=null,_pressMoved=false,_pressStartXY=null
+const LONG_PRESS_MS=450,MOVE_TOLERANCE=10
+
+function _clearPress(){
+  clearTimeout(_pressTimer)
+  if(_pressWordEl) _pressWordEl.classList.remove('pressing')
+  _pressWordEl=null
+}
+
+document.getElementById('content').addEventListener('pointerdown',e=>{
+  if(_mode!=='read') return
+  const w=e.target.closest('.word')
+  if(!w) return
+  _pressWordEl=w;_pressMoved=false;_pressStartXY=[e.clientX,e.clientY]
+  w.classList.add('pressing')
+  clearTimeout(_pressTimer)
+  _pressTimer=setTimeout(()=>{
+    if(_pressWordEl&&!_pressMoved){
+      const el=_pressWordEl
+      el.classList.remove('pressing')
+      _pressWordEl=null
+      _suppressClick=true
+      onWordLongPress(el)
+    }
+  },LONG_PRESS_MS)
+})
+document.getElementById('content').addEventListener('pointermove',e=>{
+  if(!_pressWordEl||!_pressStartXY) return
+  const dx=e.clientX-_pressStartXY[0],dy=e.clientY-_pressStartXY[1]
+  if(Math.hypot(dx,dy)>MOVE_TOLERANCE){_pressMoved=true;_clearPress()}
+})
+document.getElementById('content').addEventListener('pointerup',_clearPress)
+document.getElementById('content').addEventListener('pointercancel',_clearPress)
+
+let _explainWasPlaying=false
+let _expAudioSrc=null
+function onWordLongPress(wordEl){
+  const word=wordEl.dataset.w||wordEl.textContent
+  const paraEl=wordEl.closest('.para')
+  const paraIdx=paraEl?parseInt(paraEl.id.slice(1)):S.paraIdx
+  const context=(paraIdx>=0&&S.paras[paraIdx]!=null)?S.paras[paraIdx]:(wordEl.closest('.para-body')?.textContent||'')
+  _explainWasPlaying=S.playing
+  if(S.playing) pausePlayback()
+  openExplainPopup(word,context)
+}
+
+async function openExplainPopup(word,context){
+  document.getElementById('expWord').textContent=word
+  document.getElementById('expBody').innerHTML='<div class="exp-loading"><div class="spin" style="width:20px;height:20px;border-width:2px"></div> 解释中…</div>'
+  document.getElementById('expBackdrop').classList.remove('gone')
+
+  // 朗读这个单词（独立于段落播放器，用同一个AudioContext）
+  if(!S.ctx) S.ctx=new(window.AudioContext||window.webkitAudioContext)()
+  if(S.ctx.state==='suspended') S.ctx.resume().catch(()=>{})
+  fetch('/synthesize',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({text:word,voice:document.getElementById('vsel').value,lang:S.lang,speed:1.0})
+  }).then(async r=>{
+    if(!r.ok) return
+    const ab=await r.arrayBuffer()
+    const buf=await S.ctx.decodeAudioData(ab)
+    if(_expAudioSrc){try{_expAudioSrc.stop()}catch{}}
+    const src=S.ctx.createBufferSource()
+    src.buffer=buf;src.connect(S.ctx.destination);src.start()
+    _expAudioSrc=src
+  }).catch(()=>{})
+
+  // 拿解释
+  try{
+    const r=await fetch('/explain',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({word,context,lang:S.lang})})
+    const d=await r.json()
+    if(d.error) throw new Error(d.error)
+    document.getElementById('expBody').textContent=d.explanation||'（没有解释）'
+  }catch(e){
+    document.getElementById('expBody').innerHTML=`<div class="exp-err">解释失败：${esc(e.message)}</div>`
+  }
+}
+
+function closeExplainPopup(){
+  document.getElementById('expBackdrop').classList.add('gone')
+  if(_expAudioSrc){try{_expAudioSrc.stop()}catch{};_expAudioSrc=null}
+  if(_explainWasPlaying) resumePlayback()
+  _explainWasPlaying=false
+}
 let _tt=0
 function toast(msg,dur=2500){
   const el=document.getElementById('toast');el.textContent=msg;el.classList.add('show')
