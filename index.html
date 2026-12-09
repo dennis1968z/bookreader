@@ -639,7 +639,8 @@ function renderList(){
   S.paras.forEach((txt,i)=>{
     const d=document.createElement('div')
     d.className='para';d.id='p'+i
-    d.innerHTML=`<div class="para-idx">${i+1}</div><div class="para-body">${wrapWords(txt,S.lang)}</div>`
+    // 纯文本渲染：整本书逐字包span会生成几十万节点，iOS Safari打开极慢；长按时再按需包这一段
+    d.innerHTML=`<div class="para-idx">${i+1}</div><div class="para-body">${esc(txt)}</div>`
     d.onclick=()=>{if(_suppressClick)return;stopAll();playCurrent(i)}
     list.appendChild(d)
   })
@@ -649,7 +650,7 @@ function renderList(){
 function restoreParaBody(idx){
   if(idx<0||idx>=S.paras.length) return
   const body=document.querySelector('#p'+idx+' .para-body')
-  if(body) body.innerHTML=wrapWords(S.paras[idx],S.lang)
+  if(body) body.innerHTML=esc(S.paras[idx])
 }
 
 function fetchPara(idx){
@@ -830,29 +831,43 @@ const LONG_PRESS_MS=450,MOVE_TOLERANCE=10
 
 function _clearPress(){
   clearTimeout(_pressTimer)
+  _pressing=false
   if(_pressWordEl) _pressWordEl.classList.remove('pressing')
   _pressWordEl=null
 }
 
+// 长按触发时才把按住的那一段包成.word，再用坐标找回按住的字词（短按不改DOM）
+function _wordAt(body,x,y){
+  if(!body.querySelector('.word')){
+    const p=body.closest('.para'),idx=p?parseInt(p.id.slice(1)):-1
+    body.innerHTML=wrapWords(idx>=0?S.paras[idx]:body.textContent,S.lang)
+  }
+  const hit=document.elementFromPoint(x,y)
+  return hit&&hit.closest?hit.closest('.word'):null
+}
+
+let _pressing=false
 document.getElementById('content').addEventListener('pointerdown',e=>{
   if(_mode!=='read') return
+  const body=e.target.closest('.para-body')
+  if(!body) return
   const w=e.target.closest('.word')
-  if(!w) return
-  _pressWordEl=w;_pressMoved=false;_pressStartXY=[e.clientX,e.clientY]
-  w.classList.add('pressing')
+  _pressWordEl=w;_pressing=true;_pressMoved=false;_pressStartXY=[e.clientX,e.clientY]
+  if(w) w.classList.add('pressing')
   clearTimeout(_pressTimer)
   _pressTimer=setTimeout(()=>{
-    if(_pressWordEl&&!_pressMoved){
-      const el=_pressWordEl
-      el.classList.remove('pressing')
-      _pressWordEl=null
-      _suppressClick=true
-      onWordLongPress(el)
-    }
+    if(!_pressing||_pressMoved) return
+    _pressing=false
+    if(_pressWordEl) _pressWordEl.classList.remove('pressing')
+    _pressWordEl=null
+    const el=_wordAt(body,_pressStartXY[0],_pressStartXY[1])
+    if(!el) return
+    _suppressClick=true
+    onWordLongPress(el)
   },LONG_PRESS_MS)
 })
 document.getElementById('content').addEventListener('pointermove',e=>{
-  if(!_pressWordEl||!_pressStartXY) return
+  if(!_pressing||!_pressStartXY) return
   const dx=e.clientX-_pressStartXY[0],dy=e.clientY-_pressStartXY[1]
   if(Math.hypot(dx,dy)>MOVE_TOLERANCE){_pressMoved=true;_clearPress()}
 })
