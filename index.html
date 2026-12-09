@@ -589,7 +589,7 @@ function _startReading(serverBookId,title,paragraphs,lang){
   document.getElementById('content').innerHTML='<div class="plist" id="plist"></div>'
   setMode('read')
   document.getElementById('btnPlay').disabled=false
-  renderList()
+  renderList(progGet(serverBookId))
   showCtrl()
   playCurrent(progGet(serverBookId))
 }
@@ -632,19 +632,63 @@ fillVoices('z')
 document.getElementById('vsel').addEventListener('change',()=>S.prefetch.clear())
 document.getElementById('spd').addEventListener('change',()=>S.prefetch.clear())
 
-function renderList(){
+// 窗口化渲染：只渲染当前段附近的段落，滚到边缘再按块追加。
+// 整本书一次性排版（上百万字）在iOS Safari上要好几秒，桌面端感觉不到。
+const WIN_BEFORE=20,WIN_AFTER=40,WIN_CHUNK=40
+let _win={start:0,end:0},_winFresh=false
+
+function _paraEl(i){
+  const d=document.createElement('div')
+  d.className='para';d.id='p'+i
+  // 纯文本渲染：逐字包span会生成几十万节点；长按时再按需包这一段
+  d.innerHTML=`<div class="para-idx">${i+1}</div><div class="para-body">${esc(S.paras[i])}</div>`
+  d.onclick=()=>{if(_suppressClick)return;stopAll();playCurrent(i)}
+  return d
+}
+
+function renderList(center=0){
   const list=document.getElementById('plist')
   if(!list) return
-  list.innerHTML=''
-  S.paras.forEach((txt,i)=>{
-    const d=document.createElement('div')
-    d.className='para';d.id='p'+i
-    // 纯文本渲染：整本书逐字包span会生成几十万节点，iOS Safari打开极慢；长按时再按需包这一段
-    d.innerHTML=`<div class="para-idx">${i+1}</div><div class="para-body">${esc(txt)}</div>`
-    d.onclick=()=>{if(_suppressClick)return;stopAll();playCurrent(i)}
-    list.appendChild(d)
-  })
+  const n=S.paras.length
+  center=Math.max(0,Math.min(n-1,center))
+  _win.start=Math.max(0,center-WIN_BEFORE)
+  _win.end=Math.min(n,center+WIN_AFTER)
+  _winFresh=true
+  list.innerHTML='<div id="plBody"></div>'
+  const body=document.getElementById('plBody'),frag=document.createDocumentFragment()
+  for(let i=_win.start;i<_win.end;i++) frag.appendChild(_paraEl(i))
+  body.appendChild(frag)
   updateProg()
+}
+// 距顶/底不足一屏半就追加一块（滚动监听比IntersectionObserver在iOS上更可预期）
+const GROW_MARGIN=1500
+function _winCheck(){
+  if(_mode!=='read'||!document.getElementById('plBody')) return
+  const ct=document.getElementById('content')
+  if(ct.scrollHeight-ct.scrollTop-ct.clientHeight<GROW_MARGIN) _growDown()
+  if(ct.scrollTop<GROW_MARGIN) _growUp()
+}
+document.getElementById('content').addEventListener('scroll',_winCheck,{passive:true})
+function _growDown(){
+  const body=document.getElementById('plBody')
+  if(!body||_win.end>=S.paras.length) return
+  const end=Math.min(S.paras.length,_win.end+WIN_CHUNK),f=document.createDocumentFragment()
+  for(let i=_win.end;i<end;i++) f.appendChild(_paraEl(i))
+  body.appendChild(f);_win.end=end
+}
+function _growUp(){
+  const body=document.getElementById('plBody'),ct=document.getElementById('content')
+  if(!body||_win.start<=0) return
+  const start=Math.max(0,_win.start-WIN_CHUNK),f=document.createDocumentFragment()
+  for(let i=start;i<_win.start;i++) f.appendChild(_paraEl(i))
+  const h0=ct.scrollHeight,t0=ct.scrollTop
+  body.insertBefore(f,body.firstChild);_win.start=start
+  ct.scrollTop=t0+(ct.scrollHeight-h0)  // 保持视口位置不跳
+}
+// 跳到窗口外的段落（进度条拖动/上下段）时重建窗口
+function ensureRendered(i){
+  if(i>=_win.start&&i<_win.end) return false
+  renderList(i);return true
 }
 
 function restoreParaBody(idx){
@@ -790,8 +834,11 @@ function startRaf(){
 function clearHl(){document.querySelectorAll('.sent.hl').forEach(el=>el.classList.remove('hl'))}
 function hlPara(idx){
   document.querySelectorAll('.para.active').forEach(el=>el.classList.remove('active'))
+  ensureRendered(idx)
+  // 窗口刚重建时直接定位，平滑滚动会和_growUp的scrollTop补偿打架
+  const instant=_winFresh;_winFresh=false
   const el=document.getElementById('p'+idx)
-  if(el){el.classList.add('active');el.scrollIntoView({behavior:'smooth',block:'center'})}
+  if(el){el.classList.add('active');el.scrollIntoView({behavior:instant?'auto':'smooth',block:'center'})}
 }
 function updateProg(){
   const n=S.paras.length,i=S.paraIdx+1
