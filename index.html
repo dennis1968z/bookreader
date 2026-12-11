@@ -159,6 +159,10 @@ body.read #content{padding:76px 24px 108px;cursor:pointer}
 
 /* ── Vocabulary list ── */
 .vb-count{font-size:12px;color:var(--muted);font-weight:400;margin-left:6px}
+.vb-toolbar{display:flex;gap:8px;flex-wrap:wrap;padding-bottom:10px;margin-bottom:8px;border-bottom:1px solid var(--border)}
+.vb-exp-btn{background:var(--surf2);border:1px solid var(--border);color:var(--muted);border-radius:7px;padding:5px 10px;font-size:12px;cursor:pointer}
+.vb-exp-btn:hover{border-color:var(--accent);color:var(--accent)}
+.vb-check{margin-right:2px;flex-shrink:0;accent-color:var(--accent)}
 .vb-item{padding:12px 2px;border-bottom:1px solid var(--border)}
 .vb-item:last-child{border-bottom:none}
 .vb-head{display:flex;align-items:baseline;gap:10px}
@@ -992,6 +996,9 @@ function fmtTime(iso){
   return d.getFullYear()===new Date().getFullYear()?md:`${d.getFullYear()}-${md}`
 }
 
+let _vocabRows=[]
+let _vocabSelected=new Set()
+
 async function vocabOpen(scope){
   const isBook=scope==='book'&&!!S.bookId
   document.getElementById('vbTitle').textContent=isBook?'本书生词':'全部生词'
@@ -1007,10 +1014,46 @@ async function vocabOpen(scope){
       return
     }
     if(d.error) throw new Error(d.error)
+    _vocabRows=d
+    _vocabSelected=new Set()
     vocabRender(d,isBook)
   }catch(e){
     body.innerHTML=`<div class="bp-err">❌ ${esc(e.message)}</div>`
   }
+}
+
+function vocabToggleSelect(id,checked){
+  if(checked) _vocabSelected.add(id); else _vocabSelected.delete(id)
+  const el=document.getElementById('vbSelCount')
+  if(el) el.textContent=_vocabSelected.size
+}
+function vocabSelectAll(){
+  _vocabSelected=new Set(_vocabRows.map(v=>String(v.id)))
+  document.querySelectorAll('.vb-check').forEach(c=>c.checked=true)
+  const el=document.getElementById('vbSelCount'); if(el) el.textContent=_vocabSelected.size
+}
+function vocabSelectNone(){
+  _vocabSelected.clear()
+  document.querySelectorAll('.vb-check').forEach(c=>c.checked=false)
+  const el=document.getElementById('vbSelCount'); if(el) el.textContent='0'
+}
+function vocabExport(mode){
+  let rows=_vocabRows
+  if(mode==='selected'){
+    if(!_vocabSelected.size){ toast('还没选中任何生词'); return }
+    rows=_vocabRows.filter(v=>_vocabSelected.has(String(v.id)))
+  }
+  const data=rows.map(v=>({word:v.word,explanation:v.explanation||'',context:v.context||'',
+    book_title:v.book_title||'',book_id:v.book_id||'',created_at:v.created_at}))
+  const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'})
+  const url=URL.createObjectURL(blob)
+  const a=document.createElement('a')
+  const ts=new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')
+  a.href=url
+  a.download=`生词导出_${mode==='all'?'全部':'选中'+rows.length+'个'}_${ts}.json`
+  document.body.appendChild(a); a.click(); a.remove()
+  URL.revokeObjectURL(url)
+  toast(`已导出${rows.length}个生词到本地文件`)
 }
 
 function vocabRender(rows,isBook){
@@ -1020,9 +1063,16 @@ function vocabRender(rows,isBook){
     body.innerHTML=`<div class="vb-empty">${isBook?'这本书还没有生词<br>阅读时长按字词即可查询并自动记录':'还没有生词<br>阅读时长按字词即可查询并自动记录'}</div>`
     return
   }
-  body.innerHTML=rows.map(v=>`
+  const toolbar=`<div class="vb-toolbar">
+    <button class="vb-exp-btn" onclick="vocabExport('all')">导出全部(${rows.length})</button>
+    <button class="vb-exp-btn" onclick="vocabExport('selected')">导出选中(<span id="vbSelCount">0</span>)</button>
+    <button class="vb-exp-btn" onclick="vocabSelectAll()">全选</button>
+    <button class="vb-exp-btn" onclick="vocabSelectNone()">清空选中</button>
+  </div>`
+  body.innerHTML=toolbar+rows.map(v=>`
     <div class="vb-item">
       <div class="vb-head">
+        <input type="checkbox" class="vb-check" onchange="vocabToggleSelect('${esc(String(v.id))}',this.checked)">
         <span class="vb-word">${esc(v.word)}</span>
         <span class="vb-time">${esc(fmtTime(v.created_at))}</span>
       </div>

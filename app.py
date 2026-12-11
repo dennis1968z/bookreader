@@ -230,26 +230,36 @@ def sb_vocab_save(book_id: str, book_title: str, word: str,
         return False
 
 def sb_vocab_list(book_id=None):
-    """Return (rows, error). error is None / 'not_configured' / 'table_missing' / message."""
+    """Return (rows, error). error is None / 'not_configured' / 'table_missing' / message.
+    分页拉取全部匹配行——不止1000条也能一次性取全（PostgREST单次请求有行数上限，
+    靠offset循环绕开，而不是信任某个固定limit值"够用"）。"""
     if not _sb_ok():
         return None, 'not_configured'
-    params = {'select': 'id,book_id,book_title,word,explanation,context,created_at',
-              'order': 'created_at.desc', 'limit': '1000'}
-    if book_id:
-        params['book_id'] = f'eq.{book_id}'
-    try:
-        r = _http.get(f'{_SB_URL}/rest/v1/vocab', headers=_sb_hdrs(), params=params, timeout=10)
-    except Exception as e:
-        return None, str(e)
-    if r.status_code == 200:
-        return r.json(), None
-    try:
-        d = r.json()
-    except Exception:
-        d = {}
-    if d.get('code') in ('PGRST205', '42P01'):
-        return None, 'table_missing'
-    return None, d.get('message') or f'HTTP {r.status_code}'
+    rows_all = []
+    offset, page = 0, 1000
+    while True:
+        params = {'select': 'id,book_id,book_title,word,explanation,context,created_at',
+                  'order': 'created_at.desc', 'limit': str(page), 'offset': str(offset)}
+        if book_id:
+            params['book_id'] = f'eq.{book_id}'
+        try:
+            r = _http.get(f'{_SB_URL}/rest/v1/vocab', headers=_sb_hdrs(), params=params, timeout=15)
+        except Exception as e:
+            return None, str(e)
+        if r.status_code != 200:
+            try:
+                d = r.json()
+            except Exception:
+                d = {}
+            if d.get('code') in ('PGRST205', '42P01'):
+                return None, 'table_missing'
+            return None, d.get('message') or f'HTTP {r.status_code}'
+        page_rows = r.json()
+        rows_all.extend(page_rows)
+        if len(page_rows) < page:
+            break
+        offset += page
+    return rows_all, None
 
 
 def sb_vocab_words(book_id=None) -> set:
@@ -340,6 +350,24 @@ def parse_vocab_export(text: str) -> list:
         if word and explanation:
             entries.append({'word': word, 'explanation': explanation})
     return entries
+
+
+def parse_vocab_import_text(text: str) -> list:
+    """导入既接受词典App的txt导出格式，也接受本应用自己"导出生词"功能生成的JSON
+    （数组，每项{word,explanation,context,book_title,book_id}）——先按JSON试，
+    不是合法的词条数组再退回txt解析，两种格式复用同一套判重/插入逻辑。"""
+    stripped = text.strip()
+    if stripped.startswith('['):
+        try:
+            data = json.loads(stripped)
+            if isinstance(data, list):
+                out = [item for item in data
+                       if isinstance(item, dict) and (item.get('word') or '').strip()]
+                if out:
+                    return out
+        except Exception:
+            pass
+    return parse_vocab_export(text)
 
 
 VOCAB_API_KEY = os.environ.get('VOCAB_API_KEY', '')
@@ -946,7 +974,7 @@ def vocab_import():
     if not text:
         return jsonify({'error': 'no file/text'}), 400
 
-    parsed = parse_vocab_export(text)
+    parsed = parse_vocab_import_text(text)
     if not parsed:
         return jsonify({'error': '没有解析出任何生词，文件格式不认识'}), 400
 
@@ -956,7 +984,10 @@ def vocab_import():
     skipped_existing = 0
     skipped_dup_in_file = 0
     for e in parsed:
-        key = e['word'].lower()
+        word = (e.get('word') or '').strip()
+        if not word:
+            continue
+        key = word.lower()
         if key in existing:
             skipped_existing += 1
             continue
@@ -965,9 +996,11 @@ def vocab_import():
             continue
         seen_in_file.add(key)
         to_insert.append({
-            'book_id': 'imported', 'book_title': '导入生词本',
-            'word': e['word'], 'explanation': e['explanation'][:4000],
-            'context': '',
+            'book_id': (e.get('book_id') or 'imported'),
+            'book_title': (e.get('book_title') or '导入生词本')[:200],
+            'word': word,
+            'explanation': (e.get('explanation') or '')[:4000],
+            'context': (e.get('context') or '')[:300],
         })
 
     inserted = sb_vocab_insert_many(to_insert)
