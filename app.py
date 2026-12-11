@@ -252,6 +252,109 @@ def sb_vocab_list(book_id=None):
     return None, d.get('message') or f'HTTP {r.status_code}'
 
 
+def sb_vocab_words(book_id=None) -> set:
+    """已有生词的小写集合，用于判重。分页拉全部（PostgREST默认每页上限1000）。"""
+    words = set()
+    if not _sb_ok():
+        return words
+    offset, page = 0, 1000
+    while True:
+        params = {'select': 'word', 'limit': str(page), 'offset': str(offset)}
+        if book_id:
+            params['book_id'] = f'eq.{book_id}'
+        try:
+            r = _http.get(f'{_SB_URL}/rest/v1/vocab', headers=_sb_hdrs(), params=params, timeout=15)
+        except Exception:
+            break
+        if r.status_code != 200:
+            break
+        rows = r.json()
+        for row in rows:
+            w = (row.get('word') or '').strip().lower()
+            if w:
+                words.add(w)
+        if len(rows) < page:
+            break
+        offset += page
+    return words
+
+
+def sb_vocab_insert_new(book_id: str, book_title: str, word: str,
+                         explanation: str, context: str) -> bool:
+    """纯插入，不delete不覆盖——和 sb_vocab_save() 的去重置顶逻辑分开，
+    专门给外部写入场景用，调用前应该已经用 sb_vocab_words() 判过重。"""
+    if not _sb_ok():
+        return False
+    try:
+        r = _http.post(
+            f'{_SB_URL}/rest/v1/vocab',
+            headers={**_sb_hdrs(), 'Prefer': 'return=minimal'},
+            json={'book_id': book_id, 'book_title': book_title, 'word': word,
+                  'explanation': explanation, 'context': (context or '')[:300]},
+            timeout=8,
+        )
+        return r.status_code in (200, 201)
+    except Exception:
+        return False
+
+
+def sb_vocab_insert_many(rows: list) -> int:
+    """批量插入（分批避免单次payload过大），返回实际插入条数。"""
+    if not _sb_ok() or not rows:
+        return 0
+    inserted = 0
+    batch = 300
+    for i in range(0, len(rows), batch):
+        chunk = rows[i:i + batch]
+        try:
+            r = _http.post(
+                f'{_SB_URL}/rest/v1/vocab',
+                headers={**_sb_hdrs(), 'Prefer': 'return=minimal'},
+                json=chunk, timeout=30,
+            )
+            if r.status_code in (200, 201):
+                inserted += len(chunk)
+        except Exception:
+            pass
+    return inserted
+
+
+VOCAB_IMPORT_SEP = re.compile(r'^-{5,}\s*$', re.MULTILINE)
+
+def parse_vocab_export(text: str) -> list:
+    """解析"生词本"类App导出的txt（每条生词一块，用长横线分隔）。
+    每块第1个非空行=词头，第2行是词典名（每条都一样，丢弃），其余是解释。"""
+    entries = []
+    blocks = VOCAB_IMPORT_SEP.split(text)
+    for bi, block in enumerate(blocks):
+        lines = [ln.strip() for ln in block.splitlines()]
+        lines = [ln for ln in lines if ln]
+        if bi == 0:
+            # 第一块前面没有分隔线，混了文件头（"生词本"+时间戳），先去掉
+            while lines and (lines[0] == '生词本' or re.match(r'^\d{4}-\d\d-\d\d', lines[0])):
+                lines.pop(0)
+        if len(lines) < 2:
+            continue
+        word = lines[0]
+        explanation = '\n'.join(lines[2:]).strip()
+        if word and explanation:
+            entries.append({'word': word, 'explanation': explanation})
+    return entries
+
+
+VOCAB_API_KEY = os.environ.get('VOCAB_API_KEY', '')
+
+def _vocab_api_authed() -> bool:
+    if not VOCAB_API_KEY:
+        return False
+    got = request.headers.get('X-API-Key', '')
+    if not got:
+        auth = request.headers.get('Authorization', '')
+        if auth.startswith('Bearer '):
+            got = auth[7:]
+    return got == VOCAB_API_KEY
+
+
 # ─── Language detection ───────────────────────────────────────────────────────
 
 def detect_lang(text: str) -> str:
@@ -801,6 +904,79 @@ def vocab_list():
     if err:
         return jsonify({'error': err}), 502
     return jsonify(rows)
+
+
+@app.route('/vocab', methods=['POST'])
+def vocab_add():
+    """给外部应用用的写入接口，需要 X-API-Key（或 Authorization: Bearer）头匹配
+    VOCAB_API_KEY 环境变量。只增不覆盖：词（不分大小写）已经存在就跳过，不delete不改写。"""
+    if not _vocab_api_authed():
+        return jsonify({'error': 'unauthorized'}), 401
+    if not _sb_ok():
+        return jsonify({'error': '云端存储未配置'}), 503
+    body = request.json or {}
+    word = (body.get('word') or '').strip()
+    if not word:
+        return jsonify({'error': 'empty word'}), 400
+    if word.lower() in sb_vocab_words():
+        return jsonify({'added': False, 'reason': 'duplicate'})
+    book_id = (body.get('book_id') or 'external').strip()
+    book_title = (body.get('book_title') or '外部应用')[:200]
+    explanation = body.get('explanation') or ''
+    context = body.get('context') or ''
+    ok = sb_vocab_insert_new(book_id, book_title, word, explanation, context)
+    return jsonify({'added': ok})
+
+
+@app.route('/vocab/import', methods=['POST'])
+def vocab_import():
+    """导入"生词本"类App导出的txt文件。只增不覆盖：文件里的词只要已经在表里
+    存在（不限哪本书），直接跳过——绝不delete或改写任何已有记录。"""
+    if not _sb_ok():
+        return jsonify({'error': '云端存储未配置'}), 503
+    text = None
+    if 'file' in request.files:
+        raw = request.files['file'].read()
+        try:
+            text = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            text = raw.decode('gb18030', errors='ignore')
+    else:
+        text = (request.json or {}).get('text')
+    if not text:
+        return jsonify({'error': 'no file/text'}), 400
+
+    parsed = parse_vocab_export(text)
+    if not parsed:
+        return jsonify({'error': '没有解析出任何生词，文件格式不认识'}), 400
+
+    existing = sb_vocab_words()
+    seen_in_file = set()
+    to_insert = []
+    skipped_existing = 0
+    skipped_dup_in_file = 0
+    for e in parsed:
+        key = e['word'].lower()
+        if key in existing:
+            skipped_existing += 1
+            continue
+        if key in seen_in_file:
+            skipped_dup_in_file += 1
+            continue
+        seen_in_file.add(key)
+        to_insert.append({
+            'book_id': 'imported', 'book_title': '导入生词本',
+            'word': e['word'], 'explanation': e['explanation'][:4000],
+            'context': '',
+        })
+
+    inserted = sb_vocab_insert_many(to_insert)
+    return jsonify({
+        'total_parsed': len(parsed),
+        'inserted': inserted,
+        'skipped_existing': skipped_existing,
+        'skipped_duplicate_in_file': skipped_dup_in_file,
+    })
 
 
 if __name__ == '__main__':

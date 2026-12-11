@@ -324,11 +324,13 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:13px;heigh
     <div class="bp-modal-head">
       <span>📒</span>
       <h2><span id="vbTitle">生词表</span><span class="vb-count" id="vbCount"></span></h2>
+      <button class="lib-refresh" onclick="document.getElementById('vocabImportInput').click()" title="导入生词本txt">⇪</button>
       <button class="bp-close" onclick="vocabClose()">×</button>
     </div>
     <div class="bp-body" id="vbBody"></div>
   </div>
 </div>
+<input type="file" id="vocabImportInput" accept=".txt" style="display:none" onchange="vocabImportFile(this.files[0])">
 
 <!-- ══ BAIDU PAN MODAL ══════════════════════════════════ -->
 <div class="bp-backdrop gone" id="bpBackdrop" onclick="bpClickOutside(event)">
@@ -1032,6 +1034,24 @@ function vocabRender(rows,isBook){
 
 function vocabClose(){
   document.getElementById('vbBackdrop').classList.add('gone')
+}
+
+async function vocabImportFile(file){
+  if(!file) return
+  const inp=document.getElementById('vocabImportInput')
+  toast('导入中，大文件可能要几秒…',60000)
+  try{
+    const text=await file.text()
+    const r=await fetch('/vocab/import',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text})})
+    const d=await r.json()
+    if(d.error) throw new Error(d.error)
+    toast(`导入完成：新增${d.inserted}个，已存在跳过${d.skipped_existing}个，文件内重复跳过${d.skipped_duplicate_in_file}个`,6000)
+    vocabOpen('all')
+  }catch(e){
+    toast('导入失败：'+e.message,4000)
+  }finally{
+    inp.value=''
+  }
 }
 let _tt=0
 function toast(msg,dur=2500){
