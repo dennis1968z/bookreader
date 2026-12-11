@@ -308,6 +308,27 @@ def sb_vocab_insert_new(book_id: str, book_title: str, word: str,
         return False
 
 
+def sb_vocab_delete_many(ids: list) -> int:
+    """按id批量删除，返回请求的条数（Supabase delete不回传删了几条，
+    成功即认为全部生效——ids来自前端已加载的列表，不存在id-不匹配的情况）。"""
+    if not _sb_ok() or not ids:
+        return 0
+    deleted = 0
+    batch = 200
+    for i in range(0, len(ids), batch):
+        chunk = ids[i:i + batch]
+        try:
+            r = _http.delete(
+                f'{_SB_URL}/rest/v1/vocab', headers=_sb_hdrs(),
+                params={'id': 'in.(' + ','.join(chunk) + ')'}, timeout=15,
+            )
+            if r.status_code in (200, 204):
+                deleted += len(chunk)
+        except Exception:
+            pass
+    return deleted
+
+
 def sb_vocab_insert_many(rows: list) -> int:
     """批量插入（分批避免单次payload过大），返回实际插入条数。"""
     if not _sb_ok() or not rows:
@@ -954,6 +975,21 @@ def vocab_add():
     context = body.get('context') or ''
     ok = sb_vocab_insert_new(book_id, book_title, word, explanation, context)
     return jsonify({'added': ok})
+
+
+_UUID_RE = re.compile(r'^[0-9a-fA-F-]{8,40}$')
+
+@app.route('/vocab', methods=['DELETE'])
+def vocab_delete():
+    """删除生词表里选中的若干条，按id（前端已有的列表数据）。"""
+    if not _sb_ok():
+        return jsonify({'error': '云端存储未配置'}), 503
+    body = request.json or {}
+    ids = [i for i in (body.get('ids') or []) if isinstance(i, str) and _UUID_RE.match(i)]
+    if not ids:
+        return jsonify({'error': 'no valid ids'}), 400
+    deleted = sb_vocab_delete_many(ids)
+    return jsonify({'deleted': deleted})
 
 
 @app.route('/vocab/import', methods=['POST'])

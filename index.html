@@ -162,6 +162,9 @@ body.read #content{padding:76px 24px 108px;cursor:pointer}
 .vb-toolbar{display:flex;gap:8px;flex-wrap:wrap;padding-bottom:10px;margin-bottom:8px;border-bottom:1px solid var(--border)}
 .vb-exp-btn{background:var(--surf2);border:1px solid var(--border);color:var(--muted);border-radius:7px;padding:5px 10px;font-size:12px;cursor:pointer}
 .vb-exp-btn:hover{border-color:var(--accent);color:var(--accent)}
+.vb-del-btn{background:var(--surf2);border:1px solid var(--border);color:#e05252;border-radius:7px;padding:5px 10px;font-size:12px;cursor:pointer}
+.vb-del-btn:hover{border-color:#e05252}
+.vb-del-btn.confirming{background:#e05252;border-color:#e05252;color:#fff}
 .vb-check{margin-right:2px;flex-shrink:0;accent-color:var(--accent)}
 .vb-item{padding:12px 2px;border-bottom:1px solid var(--border)}
 .vb-item:last-child{border-bottom:none}
@@ -1056,6 +1059,34 @@ function vocabExport(mode){
   toast(`已导出${rows.length}个生词到本地文件`)
 }
 
+let _vbDelTimer=null
+async function vocabDeleteSelected(){
+  const btn=document.getElementById('vbDelBtn')
+  if(!_vocabSelected.size){ toast('还没选中任何生词'); return }
+  if(!btn.classList.contains('confirming')){
+    btn.classList.add('confirming')
+    btn.textContent=`确认删除(${_vocabSelected.size})？`
+    clearTimeout(_vbDelTimer)
+    _vbDelTimer=setTimeout(()=>{btn.classList.remove('confirming');btn.textContent='删除选中'},4000)
+    return
+  }
+  clearTimeout(_vbDelTimer)
+  const ids=[..._vocabSelected]
+  try{
+    const r=await fetch('/vocab',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids})})
+    const d=await r.json()
+    if(d.error) throw new Error(d.error)
+    _vocabRows=_vocabRows.filter(v=>!_vocabSelected.has(String(v.id)))
+    _vocabSelected=new Set()
+    const isBook=document.getElementById('vbTitle').textContent==='本书生词'
+    vocabRender(_vocabRows,isBook)
+    toast(`已删除${d.deleted}个生词`)
+  }catch(e){
+    btn.classList.remove('confirming'); btn.textContent='删除选中'
+    toast('删除失败：'+e.message)
+  }
+}
+
 function vocabRender(rows,isBook){
   const body=document.getElementById('vbBody')
   document.getElementById('vbCount').textContent=rows.length?`(${rows.length})`:''
@@ -1068,6 +1099,7 @@ function vocabRender(rows,isBook){
     <button class="vb-exp-btn" onclick="vocabExport('selected')">导出选中(<span id="vbSelCount">0</span>)</button>
     <button class="vb-exp-btn" onclick="vocabSelectAll()">全选</button>
     <button class="vb-exp-btn" onclick="vocabSelectNone()">清空选中</button>
+    <button class="vb-del-btn" id="vbDelBtn" onclick="vocabDeleteSelected()">删除选中</button>
   </div>`
   body.innerHTML=toolbar+rows.map(v=>`
     <div class="vb-item">
