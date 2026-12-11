@@ -332,6 +332,33 @@ def sb_vocab_insert_new(book_id: str, book_title: str, word: str,
         return False
 
 
+def sb_vocab_bump(word: str):
+    """外部应用重复提交同一个词：不新增记录，把已有行（不分大小写、不分book）的
+    lookup_count都+1。PostgREST的PATCH不支持"列=列+1"表达式，所以要先GET当前值再写回。
+    返回新的次数；列还没跑迁移SQL时GET会非200，直接放弃bump返回None（外部API仍正常返回duplicate）。"""
+    if not _sb_ok():
+        return None
+    try:
+        rg = _http.get(f'{_SB_URL}/rest/v1/vocab', headers=_sb_hdrs(),
+                       params={'word': f'ilike.{word}', 'select': 'id,lookup_count'}, timeout=8)
+    except Exception:
+        return None
+    if rg.status_code != 200:
+        return None
+    new_count = None
+    for row in rg.json():
+        rid = row.get('id')
+        if not rid:
+            continue
+        new_count = (row.get('lookup_count') or 1) + 1
+        try:
+            _http.patch(f'{_SB_URL}/rest/v1/vocab', headers=_sb_hdrs(),
+                        params={'id': f'eq.{rid}'}, json={'lookup_count': new_count}, timeout=8)
+        except Exception:
+            pass
+    return new_count
+
+
 def sb_vocab_delete_many(ids: list) -> int:
     """按id批量删除，返回请求的条数（Supabase delete不回传删了几条，
     成功即认为全部生效——ids来自前端已加载的列表，不存在id-不匹配的情况）。"""
@@ -1026,7 +1053,8 @@ def vocab_list():
 @app.route('/vocab', methods=['POST'])
 def vocab_add():
     """给外部应用用的写入接口，需要 X-API-Key（或 Authorization: Bearer）头匹配
-    VOCAB_API_KEY 环境变量。只增不覆盖：词（不分大小写）已经存在就跳过，不delete不改写。"""
+    VOCAB_API_KEY 环境变量。只增不覆盖：词（不分大小写）已经存在就跳过插入，
+    但会把已有行的lookup_count+1（见sb_vocab_bump），不delete不改写其他字段。"""
     if not _vocab_api_authed():
         return jsonify({'error': 'unauthorized'}), 401
     if not _sb_ok():
@@ -1036,7 +1064,11 @@ def vocab_add():
     if not word:
         return jsonify({'error': 'empty word'}), 400
     if word.lower() in sb_vocab_words():
-        return jsonify({'added': False, 'reason': 'duplicate'})
+        visits = sb_vocab_bump(word)
+        resp = {'added': False, 'reason': 'duplicate'}
+        if visits is not None:
+            resp['visits'] = visits
+        return jsonify(resp)
     book_id = (body.get('book_id') or 'external').strip()
     book_title = (body.get('book_title') or '外部应用')[:200]
     explanation = body.get('explanation') or ''
