@@ -391,6 +391,50 @@ def parse_vocab_import_text(text: str) -> list:
     return parse_vocab_export(text)
 
 
+try:
+    from wordfreq import zipf_frequency
+    _WORDFREQ_OK = True
+except Exception:
+    _WORDFREQ_OK = False
+
+_WORD_TOKEN_RE = re.compile(r"[A-Za-z']+")
+
+def predict_unknown_words(book_text: str, known_hard_words: set) -> dict:
+    """基于用户生词本（已经查过、确认不认识的词）估一个"个人难度阈值"——
+    用这些词在通用语料里的罕见程度（wordfreq的zipf分，越低越生僻，0=语料库里没见过）
+    取中位数当阈值，再扫新文章里没查过的词，罕见程度达到或超过这个阈值的就当候选生词。
+    纯统计启发式（不是语义/语境理解），词量太少时阈值不可靠，直接跳过不预测。"""
+    if not _WORDFREQ_OK:
+        return {'predicted': [], 'error': 'wordfreq_unavailable'}
+    hard_scores = []
+    for w in known_hard_words:
+        w = (w or '').strip()
+        if w.isascii() and w.isalpha() and len(w) >= 3:
+            z = zipf_frequency(w.lower(), 'en', wordlist='large')
+            if z > 0:
+                hard_scores.append(z)
+    if len(hard_scores) < 15:
+        return {'predicted': [], 'insufficient_data': True, 'basis_count': len(hard_scores)}
+    hard_scores.sort()
+    threshold = hard_scores[len(hard_scores) // 2]
+
+    known_lower = {(w or '').strip().lower() for w in known_hard_words}
+    candidates = {}
+    for m in _WORD_TOKEN_RE.finditer(book_text):
+        w = m.group(0)
+        if len(w) < 4 or not w.isascii():
+            continue
+        lw = w.lower()
+        if lw in known_lower or lw in candidates:
+            continue
+        z = zipf_frequency(lw, 'en', wordlist='large')
+        if z == 0.0 or z <= threshold:
+            candidates[lw] = z
+    ranked = sorted(candidates.items(), key=lambda kv: kv[1])
+    return {'predicted': [w for w, _ in ranked[:600]],
+            'basis_count': len(hard_scores), 'threshold': round(threshold, 2)}
+
+
 VOCAB_API_KEY = os.environ.get('VOCAB_API_KEY', '')
 
 def _vocab_api_authed() -> bool:
@@ -978,6 +1022,23 @@ def vocab_add():
 
 
 _UUID_RE = re.compile(r'^[0-9a-fA-F-]{8,40}$')
+_BOOK_ID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+
+@app.route('/vocab/predict')
+def vocab_predict():
+    """给阅读器用：书打开时调一次，基于生词本历史，预测这本书里"没查过但大概率
+    也不认识"的词，前端拿回词表提前标出来（不用等长按才发现是生词）。"""
+    book_id = request.args.get('book_id', '')
+    if not _BOOK_ID_RE.match(book_id):
+        return jsonify({'error': 'invalid book_id'}), 400
+    book = sb_get(book_id)
+    if not book:
+        return jsonify({'error': 'book not found'}), 404
+    if (book.get('lang') or 'z') != 'a':
+        return jsonify({'predicted': [], 'reason': 'non_english'})
+    text = '\n'.join(book.get('paragraphs') or [])
+    known = sb_vocab_words()
+    return jsonify(predict_unknown_words(text, known))
 
 @app.route('/vocab', methods=['DELETE'])
 def vocab_delete():

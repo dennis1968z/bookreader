@@ -8,3 +8,6 @@ pymupdf
 ebooklib
 python-docx
 olefile
+
+# Personal vocab-based unknown-word prediction (/vocab/predict)
+wordfreq

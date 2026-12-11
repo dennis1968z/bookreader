@@ -157,6 +157,9 @@ body.read #content{padding:76px 24px 108px;cursor:pointer}
 .exp-err{color:#e05252;font-size:13px}
 .exp-hint{margin-top:14px;font-size:11px;color:var(--muted);text-align:center}
 
+/* ── Predicted-unknown-word marks (inline in reading text) ── */
+.predict-mark{background:none;border-bottom:2px dotted var(--accent);padding-bottom:1px}
+
 /* ── Vocabulary list ── */
 .vb-count{font-size:12px;color:var(--muted);font-weight:400;margin-left:6px}
 .vb-toolbar{display:flex;gap:8px;flex-wrap:wrap;padding-bottom:10px;margin-bottom:8px;border-bottom:1px solid var(--border)}
@@ -598,6 +601,8 @@ function _startReading(serverBookId,title,paragraphs,lang){
   document.getElementById('content').innerHTML='<div class="plist" id="plist"></div>'
   setMode('read')
   document.getElementById('btnPlay').disabled=false
+  _predictSet=new Set();_predictRe=null
+  if(lang==='a') loadPredictedWords(serverBookId)
   renderList(progGet(serverBookId))
   showCtrl()
   playCurrent(progGet(serverBookId))
@@ -646,11 +651,48 @@ document.getElementById('spd').addEventListener('change',()=>S.prefetch.clear())
 const WIN_BEFORE=20,WIN_AFTER=40,WIN_CHUNK=40
 let _win={start:0,end:0},_winFresh=false
 
+// 预测生词标记：基于生词本历史预测出的"大概率也不认识"的词，阅读前就标出来。
+// 只包命中的词（不是逐词全包span），避免重蹈长按功能最初"整本预包span"的性能坑。
+let _predictSet=new Set(),_predictRe=null
+async function loadPredictedWords(bookId){
+  try{
+    const r=await fetch('/vocab/predict?book_id='+encodeURIComponent(bookId))
+    const d=await r.json()
+    if(!d.predicted||!d.predicted.length) return
+    _predictSet=new Set(d.predicted)
+    _predictRe=new RegExp('\\b(?:'+d.predicted.map(w=>w.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|')+')\\b','gi')
+    _reapplyPredictMarks()
+    toast(`已基于生词本预测${d.predicted.length}个可能生词`)
+  }catch{}
+}
+function markPredicted(text){
+  text=text||''
+  if(!_predictRe) return esc(text)
+  let out='',last=0,m
+  _predictRe.lastIndex=0
+  while((m=_predictRe.exec(text))){
+    if(m.index>last) out+=esc(text.slice(last,m.index))
+    out+=`<mark class="predict-mark">${esc(m[0])}</mark>`
+    last=m.index+m[0].length
+  }
+  out+=esc(text.slice(last))
+  return out
+}
+function _reapplyPredictMarks(){
+  if(!_predictRe) return
+  document.querySelectorAll('#plBody .para').forEach(p=>{
+    if(p.classList.contains('active')) return   // 正在朗读的段落走wrapWords()那套结构，不在这里重排
+    const idx=parseInt(p.id.slice(1))
+    const body=p.querySelector('.para-body')
+    if(body) body.innerHTML=markPredicted(S.paras[idx])
+  })
+}
+
 function _paraEl(i){
   const d=document.createElement('div')
   d.className='para';d.id='p'+i
   // 纯文本渲染：逐字包span会生成几十万节点；长按时再按需包这一段
-  d.innerHTML=`<div class="para-idx">${i+1}</div><div class="para-body">${esc(S.paras[i])}</div>`
+  d.innerHTML=`<div class="para-idx">${i+1}</div><div class="para-body">${markPredicted(S.paras[i])}</div>`
   d.onclick=()=>{if(_suppressClick)return;stopAll();playCurrent(i)}
   return d
 }
@@ -703,7 +745,7 @@ function ensureRendered(i){
 function restoreParaBody(idx){
   if(idx<0||idx>=S.paras.length) return
   const body=document.querySelector('#p'+idx+' .para-body')
-  if(body) body.innerHTML=esc(S.paras[idx])
+  if(body) body.innerHTML=markPredicted(S.paras[idx])
 }
 
 function fetchPara(idx){
@@ -874,7 +916,8 @@ function wrapWords(text,lang){
   let out='',last=0,m
   while((m=re.exec(text))){
     if(m.index>last) out+=esc(text.slice(last,m.index))
-    out+=`<span class="word" data-w="${esc(m[0])}">${esc(m[0])}</span>`
+    const cls=_predictSet.has(m[0].toLowerCase())?'word predict-mark':'word'
+    out+=`<span class="${cls}" data-w="${esc(m[0])}">${esc(m[0])}</span>`
     last=m.index+m[0].length
   }
   out+=esc(text.slice(last))
