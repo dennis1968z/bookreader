@@ -169,6 +169,10 @@ body.read #content{padding:76px 24px 108px;cursor:pointer}
 .vb-del-btn:hover{border-color:#e05252}
 .vb-del-btn.confirming{background:#e05252;border-color:#e05252;color:#fff}
 .vb-check{margin-right:2px;flex-shrink:0;accent-color:var(--accent)}
+.vb-cnt{font-size:11px;border-radius:10px;padding:1px 7px;flex-shrink:0;white-space:nowrap}
+.vb-cnt-new{background:var(--surf2);color:var(--muted)}
+.vb-cnt-mid{background:rgba(230,180,50,.18);color:#d9a521}
+.vb-cnt-hard{background:rgba(224,82,82,.18);color:#e05252}
 .vb-item{padding:12px 2px;border-bottom:1px solid var(--border)}
 .vb-item:last-child{border-bottom:none}
 .vb-head{display:flex;align-items:baseline;gap:10px}
@@ -235,6 +239,7 @@ body.read .ctrl-top{
 .row-read{display:flex;align-items:center;gap:10px;width:100%}
 .back-btn{background:none;border:1px solid rgba(255,255,255,.15);color:var(--muted);border-radius:6px;padding:5px 10px;font-size:12px;cursor:pointer;white-space:nowrap;flex-shrink:0}
 .back-btn:hover{border-color:var(--accent);color:var(--accent)}
+.back-btn.off{opacity:.4}
 .book-name-ctrl{font-size:13px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
 select{background:rgba(36,36,40,.9);border:1px solid var(--border);color:var(--text);border-radius:6px;padding:4px 8px;font-size:12px;cursor:pointer;outline:none;flex-shrink:0}
 select:focus{border-color:var(--accent)}
@@ -294,6 +299,7 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:13px;heigh
         <button class="back-btn" onclick="goLibrary()">← 书架</button>
         <div class="book-name-ctrl" id="bookName"></div>
         <button class="back-btn" onclick="vocabOpen('book')" title="本书生词">📒 生词</button>
+        <button class="back-btn" id="predictBtn" onclick="togglePredict()">🔍</button>
         <select id="vsel" title="声音"></select>
       </div>
     </div>
@@ -602,7 +608,8 @@ function _startReading(serverBookId,title,paragraphs,lang){
   setMode('read')
   document.getElementById('btnPlay').disabled=false
   _predictSet=new Set();_predictRe=null
-  if(lang==='a') loadPredictedWords(serverBookId)
+  _updatePredictBtn()
+  if(lang==='a'&&_predictEnabled) loadPredictedWords(serverBookId)
   renderList(progGet(serverBookId))
   showCtrl()
   playCurrent(progGet(serverBookId))
@@ -653,17 +660,40 @@ let _win={start:0,end:0},_winFresh=false
 
 // 预测生词标记：基于生词本历史预测出的"大概率也不认识"的词，阅读前就标出来。
 // 只包命中的词（不是逐词全包span），避免重蹈长按功能最初"整本预包span"的性能坑。
+// 可关闭，关闭后回到纯长按查词的传统方式（localStorage记住全局偏好）。
+let _predictEnabled=(localStorage.getItem('predictEnabled')??'1')!=='0'
 let _predictSet=new Set(),_predictRe=null
 async function loadPredictedWords(bookId){
   try{
     const r=await fetch('/vocab/predict?book_id='+encodeURIComponent(bookId))
     const d=await r.json()
+    if(!_predictEnabled||S.bookId!==bookId) return   // 请求飞回来之前可能已经关闭开关或切了书
     if(!d.predicted||!d.predicted.length) return
     _predictSet=new Set(d.predicted)
     _predictRe=new RegExp('\\b(?:'+d.predicted.map(w=>w.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|')+')\\b','gi')
     _reapplyPredictMarks()
     toast(`已基于生词本预测${d.predicted.length}个可能生词`)
   }catch{}
+}
+function _updatePredictBtn(){
+  const b=document.getElementById('predictBtn')
+  if(!b) return
+  b.classList.toggle('off',!_predictEnabled)
+  b.title=_predictEnabled?'预测生词标记：开（点击关闭，改用传统长按查词）':'预测生词标记：关（传统方式，仅长按查词）'
+}
+_updatePredictBtn()
+function togglePredict(){
+  _predictEnabled=!_predictEnabled
+  localStorage.setItem('predictEnabled',_predictEnabled?'1':'0')
+  _updatePredictBtn()
+  if(_predictEnabled){
+    if(S.lang==='a'&&S.bookId) loadPredictedWords(S.bookId)
+    toast('已开启生词预测标记')
+  }else{
+    _predictSet=new Set();_predictRe=null
+    _reapplyPredictMarks()
+    toast('已关闭生词预测标记，改用传统长按查词')
+  }
 }
 function markPredicted(text){
   text=text||''
@@ -679,7 +709,7 @@ function markPredicted(text){
   return out
 }
 function _reapplyPredictMarks(){
-  if(!_predictRe) return
+  // _predictRe为null时markPredicted()会退化成纯文本——顺带用来清除已有标记（关开关时）
   document.querySelectorAll('#plBody .para').forEach(p=>{
     if(p.classList.contains('active')) return   // 正在朗读的段落走wrapWords()那套结构，不在这里重排
     const idx=parseInt(p.id.slice(1))
@@ -1090,7 +1120,7 @@ function vocabExport(mode){
     rows=_vocabRows.filter(v=>_vocabSelected.has(String(v.id)))
   }
   const data=rows.map(v=>({word:v.word,explanation:v.explanation||'',context:v.context||'',
-    book_title:v.book_title||'',book_id:v.book_id||'',created_at:v.created_at}))
+    book_title:v.book_title||'',book_id:v.book_id||'',created_at:v.created_at,lookup_count:v.lookup_count}))
   const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'})
   const url=URL.createObjectURL(blob)
   const a=document.createElement('a')
@@ -1130,6 +1160,13 @@ async function vocabDeleteSelected(){
   }
 }
 
+function vocabCountBadge(n){
+  // lookup_count：这个词被重复查过几次，近似表示掌握程度（老表没迁移SQL时后端不返回这个字段，n为undefined就不显示）
+  if(n==null) return ''
+  const lvl=n>=5?'hard':n>=2?'mid':'new'
+  const lbl=n>=5?`查过${n}次·常忘`:`查过${n}次`
+  return `<span class="vb-cnt vb-cnt-${lvl}">${lbl}</span>`
+}
 function vocabRender(rows,isBook){
   const body=document.getElementById('vbBody')
   document.getElementById('vbCount').textContent=rows.length?`(${rows.length})`:''
@@ -1149,6 +1186,7 @@ function vocabRender(rows,isBook){
       <div class="vb-head">
         <input type="checkbox" class="vb-check" onchange="vocabToggleSelect('${esc(String(v.id))}',this.checked)">
         <span class="vb-word">${esc(v.word)}</span>
+        ${vocabCountBadge(v.lookup_count)}
         <span class="vb-time">${esc(fmtTime(v.created_at))}</span>
       </div>
       ${isBook?'':`<div class="vb-book">《${esc(v.book_title||'未知书籍')}》</div>`}

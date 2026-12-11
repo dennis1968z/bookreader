@@ -205,9 +205,14 @@ VOCAB_SETUP_SQL = (
     '  word text NOT NULL,\n'
     '  explanation text,\n'
     '  context text,\n'
+    '  lookup_count integer NOT NULL DEFAULT 1,\n'
     '  created_at timestamptz NOT NULL DEFAULT now()\n'
     ');\n'
     'CREATE INDEX IF NOT EXISTS vocab_book_time ON vocab (book_id, created_at DESC);'
+)
+# 给已经建过表的老用户迁移用——表已存在时上面那条CREATE TABLE IF NOT EXISTS不会补字段
+VOCAB_ADD_COUNT_SQL = (
+    'ALTER TABLE vocab ADD COLUMN IF NOT EXISTS lookup_count integer NOT NULL DEFAULT 1;'
 )
 
 def sb_vocab_save(book_id: str, book_title: str, word: str,
@@ -215,14 +220,28 @@ def sb_vocab_save(book_id: str, book_title: str, word: str,
     if not _sb_ok():
         return False
     try:
-        # 同一本书里再次查同一个词：删旧记录再插入，让它回到列表最前面，而不是重复堆积
+        # 同一本书里再次查同一个词：先取旧记录的查询次数做累加，再删旧插新
+        # （插新是为了让它回到列表最前面，不是重复堆积；次数要跟着传过去，不能被删了就丢）
+        prev_count = None
+        try:
+            rg = _http.get(f'{_SB_URL}/rest/v1/vocab', headers=_sb_hdrs(),
+                           params={'book_id': f'eq.{book_id}', 'word': f'eq.{word}',
+                                    'select': 'lookup_count'}, timeout=8)
+            if rg.status_code == 200:
+                rows = rg.json()
+                prev_count = (rows[0].get('lookup_count') or 1) if rows else 0
+        except Exception:
+            prev_count = None   # lookup_count列还没迁移时GET会非200，退化成不带这个字段
         _http.delete(f'{_SB_URL}/rest/v1/vocab', headers=_sb_hdrs(),
                      params={'book_id': f'eq.{book_id}', 'word': f'eq.{word}'}, timeout=8)
+        payload = {'book_id': book_id, 'book_title': book_title, 'word': word,
+                   'explanation': explanation, 'context': context[:300]}
+        if prev_count is not None:
+            payload['lookup_count'] = prev_count + 1
         r = _http.post(
             f'{_SB_URL}/rest/v1/vocab',
             headers={**_sb_hdrs(), 'Prefer': 'return=minimal'},
-            json={'book_id': book_id, 'book_title': book_title, 'word': word,
-                  'explanation': explanation, 'context': context[:300]},
+            json=payload,
             timeout=8,
         )
         return r.status_code in (200, 201)
@@ -237,8 +256,9 @@ def sb_vocab_list(book_id=None):
         return None, 'not_configured'
     rows_all = []
     offset, page = 0, 1000
+    select_fields = 'id,book_id,book_title,word,explanation,context,created_at,lookup_count'
     while True:
-        params = {'select': 'id,book_id,book_title,word,explanation,context,created_at',
+        params = {'select': select_fields,
                   'order': 'created_at.desc', 'limit': str(page), 'offset': str(offset)}
         if book_id:
             params['book_id'] = f'eq.{book_id}'
@@ -253,6 +273,10 @@ def sb_vocab_list(book_id=None):
                 d = {}
             if d.get('code') in ('PGRST205', '42P01'):
                 return None, 'table_missing'
+            if d.get('code') == '42703' and 'lookup_count' in select_fields:
+                # 老表还没跑迁移SQL加lookup_count列——退化成不带这个字段重试（同款见sb_save()的cover列兜底）
+                select_fields = 'id,book_id,book_title,word,explanation,context,created_at'
+                continue
             return None, d.get('message') or f'HTTP {r.status_code}'
         page_rows = r.json()
         rows_all.extend(page_rows)
