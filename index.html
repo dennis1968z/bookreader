@@ -660,8 +660,8 @@ let _win={start:0,end:0},_winFresh=false
 
 // 预测生词标记：基于生词本历史预测出的"大概率也不认识"的词，阅读前就标出来。
 // 只包命中的词（不是逐词全包span），避免重蹈长按功能最初"整本预包span"的性能坑。
-// 可关闭，关闭后回到纯长按查词的传统方式（localStorage记住全局偏好）。
-let _predictEnabled=(localStorage.getItem('predictEnabled')??'1')!=='0'
+// 默认关闭，优先保证点开书后尽快看到内容+开始朗读；用户手动开开关才会预测。
+let _predictEnabled=localStorage.getItem('predictEnabled')==='1'
 let _predictSet=new Set(),_predictRe=null
 async function loadPredictedWords(bookId){
   try{
