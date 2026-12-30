@@ -371,6 +371,16 @@ function progSet(id,n){ if(id) localStorage.setItem('p_'+id,n) }
 function cntGet(id){ return +localStorage.getItem('c_'+id)||0 }
 function cntSet(id,n){ if(id) localStorage.setItem('c_'+id,n) }
 
+// 新书首次导入时，跳过开头的版权页/出版信息段落，直接定位到正文第一段。
+// 只在"从未打开过"的新书上生效（由调用方在_startReading前调progSet写入起始位置）。
+const FRONTMATTER_RE=/(版权所有|翻印必究|侵权必究|盗版必究|图书在版编目|责任编辑|责任校对|装帧设计|封面设计|版式设计|出版发行|经销[:：]|印次[:：]|版次[:：]|开本[:：]|印张[:：]|字数[:：]|定价[:：]|ISBN|国家新闻出版|版权声明|未经.{0,6}许可|本书不得|保留所有权利|Copyright\s*[©Cc]|All rights reserved|Published by|Printed in|Library of Congress|without (the )?(prior )?(written )?permission|No part of this (publication|book))/
+function detectContentStart(paras){
+  const n=Math.min(paras.length,20)
+  let i=0
+  while(i<n&&FRONTMATTER_RE.test(paras[i])) i++
+  return i<paras.length?i:0
+}
+
 // ════════════════════════════════════════════════════════
 //  IndexedDB paragraph cache
 // ════════════════════════════════════════════════════════
@@ -593,6 +603,8 @@ async function addBook(file){
     const title=file.name.replace(/\.[^.]+$/,'')
     BookCache.put(d.book_id,title,d.paragraphs,d.lang,d.cover).catch(()=>{})
     cntSet(d.book_id,d.paragraphs.length)
+    const startIdx=detectContentStart(d.paragraphs)
+    if(startIdx>0) progSet(d.book_id,startIdx)
     hideOv()
     _startReading(d.book_id,title,d.paragraphs,d.lang||'z')
   }catch(e){hideOv();toast('❌ '+e.message,4000);renderLibrary()}
@@ -1426,6 +1438,8 @@ async function bpImport(fsid, name) {
     const title = d.title || name.replace(/\.[^.]+$/, '')
     BookCache.put(d.book_id, title, d.paragraphs, d.lang, d.cover).catch(() => {})
     cntSet(d.book_id, d.paragraphs.length)
+    const startIdx = detectContentStart(d.paragraphs)
+    if (startIdx > 0) progSet(d.book_id, startIdx)
     hideOv()
     _startReading(d.book_id, title, d.paragraphs, d.lang || 'z')
   } catch (e) {
