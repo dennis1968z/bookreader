@@ -195,6 +195,38 @@ def sb_delete(book_id: str) -> bool:
     except Exception:
         return False
 
+def sb_set_progress(book_id: str, last_para: int) -> bool:
+    """跨设备阅读进度：写 books.last_para。列不存在（老库没跑迁移SQL）时静默失败，
+    不影响本地localStorage进度，只是不跨设备同步。"""
+    if not _sb_ok():
+        return False
+    try:
+        r = _http.patch(
+            f'{_SB_URL}/rest/v1/books?id=eq.{book_id}',
+            headers={**_sb_hdrs(), 'Prefer': 'return=minimal'},
+            json={'last_para': last_para},
+            timeout=8,
+        )
+        return r.status_code in (200, 204)
+    except Exception:
+        return False
+
+def sb_get_progress(book_id: str):
+    if not _sb_ok():
+        return None
+    try:
+        r = _http.get(
+            f'{_SB_URL}/rest/v1/books?id=eq.{book_id}&select=last_para',
+            headers=_sb_hdrs(),
+            timeout=8,
+        )
+        if r.status_code != 200:
+            return None
+        data = r.json()
+        return (data[0].get('last_para') if data else None) if isinstance(data, list) else None
+    except Exception:
+        return None
+
 
 # ─── Vocabulary (生词表) ──────────────────────────────────────────────────────
 VOCAB_SETUP_SQL = (
@@ -794,6 +826,23 @@ def get_book(book_id):
     if not book:
         return jsonify({'error': 'Book not found'}), 404
     return jsonify(book)
+
+@app.route('/book/<book_id>/progress', methods=['GET'])
+def get_book_progress(book_id):
+    if not re.match(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', book_id):
+        return jsonify({'error': 'Invalid ID'}), 400
+    last_para = sb_get_progress(book_id)
+    return jsonify({'last_para': last_para if last_para is not None else 0})
+
+@app.route('/book/<book_id>/progress', methods=['POST'])
+def set_book_progress(book_id):
+    if not re.match(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', book_id):
+        return jsonify({'error': 'Invalid ID'}), 400
+    body = request.json or {}
+    last_para = body.get('last_para')
+    if not isinstance(last_para, int) or last_para < 0:
+        return jsonify({'error': 'Invalid last_para'}), 400
+    return jsonify({'ok': sb_set_progress(book_id, last_para)})
 
 @app.route('/book/<book_id>', methods=['DELETE'])
 def delete_book(book_id):

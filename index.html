@@ -367,9 +367,31 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:13px;heigh
 //  Progress / count cache (small — stays in localStorage)
 // ════════════════════════════════════════════════════════
 function progGet(id){ return +localStorage.getItem('p_'+id)||0 }
-function progSet(id,n){ if(id) localStorage.setItem('p_'+id,n) }
+function progSet(id,n){ if(!id) return; localStorage.setItem('p_'+id,n); _syncProgress(id,n) }
 function cntGet(id){ return +localStorage.getItem('c_'+id)||0 }
 function cntSet(id,n){ if(id) localStorage.setItem('c_'+id,n) }
+
+// 跨设备进度同步：写本地的同时节流推一份到服务端(books.last_para)，
+// 打开书时(openBook/_pullServerProgress)如果服务端进度更靠后就采用服务端的——
+// 实现"手机读到一半，换设备打开同一本书也能接上"。失败就静默，不影响本地阅读。
+let _syncTimer=null,_syncPending=null
+function _syncProgress(id,n){
+  _syncPending={id,n}
+  if(_syncTimer) return
+  _syncTimer=setTimeout(()=>{
+    const p=_syncPending;_syncTimer=null;_syncPending=null
+    if(!p) return
+    fetch('/book/'+p.id+'/progress',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({last_para:p.n})}).catch(()=>{})
+  },1500)
+}
+async function _pullServerProgress(id){
+  try{
+    const r=await fetch('/book/'+id+'/progress')
+    const d=await r.json()
+    if(typeof d.last_para==='number'&&d.last_para>progGet(id)) localStorage.setItem('p_'+id,d.last_para)
+  }catch{}
+}
 
 // 新书首次导入时，跳过开头的版权页/出版信息段落，直接定位到正文第一段。
 // 只在"从未打开过"的新书上生效（由调用方在_startReading前调progSet写入起始位置）。
@@ -573,6 +595,7 @@ async function openBook(serverBookId){
   let cached=null
   try{cached=await BookCache.get(serverBookId)}catch{}
   if(cached&&cached.paragraphs&&cached.paragraphs.length){
+    await _pullServerProgress(serverBookId)
     _startReading(serverBookId,cached.title,cached.paragraphs,cached.lang||'z')
     return
   }
@@ -583,6 +606,7 @@ async function openBook(serverBookId){
     if(!r.ok||d.error) throw new Error(d.error||'获取失败')
     BookCache.put(serverBookId,d.title,d.paragraphs,d.lang,d.cover).catch(()=>{})
     cntSet(serverBookId,d.paragraphs.length)
+    if(typeof d.last_para==='number'&&d.last_para>progGet(serverBookId)) localStorage.setItem('p_'+serverBookId,d.last_para)
     hideOv()
     _startReading(serverBookId,d.title,d.paragraphs,d.lang||'z')
   }catch(e){hideOv();toast('❌ '+e.message,4000)}
