@@ -620,8 +620,8 @@ function _startReading(serverBookId,title,paragraphs,lang){
 // ════════════════════════════════════════════════════════
 const S={
   bookId:null,paras:[],lang:'z',paraIdx:-1,
-  playing:false,ctx:null,sources:[],
-  sentTimings:[],pid:0,raf:0,
+  playing:false,ctx:null,audioEl:null,curUrl:null,
+  sentTimings:[],pid:0,
   prefetch:new Map(),
 }
 
@@ -788,10 +788,18 @@ function fetchPara(idx){
   }).then(async r=>{
     if(!r.ok) throw new Error('HTTP '+r.status)
     const timings=JSON.parse(r.headers.get('X-Timings')||'[]')
-    const ab=await r.arrayBuffer()
-    const buf=await S.ctx.decodeAudioData(ab)
-    return{buf,timings}
+    const blob=await r.blob()
+    return{url:URL.createObjectURL(blob),timings}
   }).catch(()=>null))
+}
+
+function _ensureAudioEl(){
+  if(S.audioEl) return
+  S.audioEl=new Audio()
+  S.audioEl.preload='auto'
+  S.audioEl.addEventListener('timeupdate',_onTimeUpdate)
+  S.audioEl.addEventListener('ended',()=>{if(S.playing) onParaEnded()})
+  _setupMediaSession()
 }
 
 async function playCurrent(paraIdx,clearCache=true){
@@ -800,9 +808,7 @@ async function playCurrent(paraIdx,clearCache=true){
   const pid=++S.pid
   progSet(S.bookId,paraIdx)
   hlPara(paraIdx);updateProg();setBtn('load')
-
-  if(!S.ctx) S.ctx=new(window.AudioContext||window.webkitAudioContext)()
-  if(S.ctx.state==='suspended') S.ctx.resume().catch(()=>{})
+  _ensureAudioEl()
 
   if(!S.prefetch.has(paraIdx)) fetchPara(paraIdx)
   let result
@@ -815,20 +821,24 @@ async function playCurrent(paraIdx,clearCache=true){
   }
   if(S.pid!==pid) return
 
-  const{buf,timings}=result
+  const{url,timings}=result
   renderWordsInPara(paraIdx,timings)
 
-  const start=S.ctx.currentTime+0.05
-  const src=S.ctx.createBufferSource()
-  src.buffer=buf;src.connect(S.ctx.destination);src.start(start)
-  S.sources=[src]
-  S.sentTimings=timings.map(t=>({text:t.text,ctxStart:start+t.start,ctxEnd:start+t.end}))
+  if(S.curUrl) URL.revokeObjectURL(S.curUrl)
+  S.curUrl=url
+  S.sentTimings=timings
+  _lastSent=-1
+  S.audioEl.src=url
+  try{await S.audioEl.play()}catch(e){
+    if(S.pid===pid){toast('⚠ 播放被浏览器拦截，请点击播放按钮');setBtn('play')}
+    return
+  }
+  if(S.pid!==pid) return
 
-  setBtn('pause');startRaf();S.playing=true
+  setBtn('pause');S.playing=true
   showCtrl(true)
   fetchPara(paraIdx+1)
-
-  src.onended=()=>{if(S.pid===pid&&S.playing) onParaEnded()}
+  _updateMediaSessionMeta()
 }
 
 function renderWordsInPara(paraIdx,timings){
@@ -847,11 +857,10 @@ function onParaEnded(){
 }
 
 function stopAll(clearCache=true){
-  cancelAnimationFrame(S.raf)
   restoreParaBody(S.paraIdx)
   S.pid++;S.playing=false
-  S.sources.forEach(s=>{try{s.stop()}catch(e){}})
-  S.sources=[];S.sentTimings=[]
+  if(S.audioEl){try{S.audioEl.pause()}catch(e){}}
+  S.sentTimings=[]
   if(clearCache) S.prefetch.clear()
   setBtn('play');clearHl()
   showCtrl()
@@ -859,20 +868,24 @@ function stopAll(clearCache=true){
 
 function pausePlayback(){
   if(!S.playing) return
-  S.ctx&&S.ctx.suspend()
-  S.playing=false;cancelAnimationFrame(S.raf);setBtn('play');clearHl()
+  if(S.audioEl) S.audioEl.pause()
+  S.playing=false;setBtn('play');clearHl()
   showCtrl()
+  if('mediaSession' in navigator) navigator.mediaSession.playbackState='paused'
 }
 function resumePlayback(){
-  if(S.ctx&&S.ctx.state==='suspended'&&S.sources.length>0){
-    S.ctx.resume();S.playing=true;setBtn('pause');startRaf()
-    showCtrl(true)
+  if(S.audioEl&&S.audioEl.paused&&S.audioEl.src){
+    S.audioEl.play().then(()=>{
+      S.playing=true;setBtn('pause')
+      showCtrl(true)
+      if('mediaSession' in navigator) navigator.mediaSession.playbackState='playing'
+    }).catch(()=>{toast('⚠ 播放被浏览器拦截，请点击播放按钮')})
   }
 }
 function togglePlay(){
   if(S.playing){
     pausePlayback()
-  }else if(S.ctx&&S.ctx.state==='suspended'&&S.sources.length>0){
+  }else if(S.audioEl&&S.audioEl.paused&&S.audioEl.src){
     resumePlayback()
   }else{
     playCurrent(S.paraIdx>=0?S.paraIdx:0)
@@ -891,25 +904,39 @@ function seek(e){
 }
 
 let _lastSent=-1
-function startRaf(){
-  _lastSent=-1
-  const tick=()=>{
-    if(!S.playing||!S.ctx) return
-    const now=S.ctx.currentTime,ti=S.sentTimings
-    let active=-1
-    for(let i=0;i<ti.length;i++) if(now>=ti[i].ctxStart&&now<ti[i].ctxEnd){active=i;break}
-    if(active===-1&&ti.length>0&&now>=ti[ti.length-1].ctxStart) active=ti.length-1
-    if(active!==_lastSent){
-      document.querySelectorAll('.sent.hl').forEach(el=>el.classList.remove('hl'))
-      if(active>=0){
-        const el=document.getElementById('s'+active)
-        if(el){el.classList.add('hl');el.scrollIntoView({behavior:'smooth',block:'nearest'})}
-      }
-      _lastSent=active
+function _onTimeUpdate(){
+  if(!S.playing) return
+  const now=S.audioEl.currentTime,ti=S.sentTimings
+  let active=-1
+  for(let i=0;i<ti.length;i++) if(now>=ti[i].start&&now<ti[i].end){active=i;break}
+  if(active===-1&&ti.length>0&&now>=ti[ti.length-1].start) active=ti.length-1
+  if(active!==_lastSent){
+    document.querySelectorAll('.sent.hl').forEach(el=>el.classList.remove('hl'))
+    if(active>=0){
+      const el=document.getElementById('s'+active)
+      if(el){el.classList.add('hl');el.scrollIntoView({behavior:'smooth',block:'nearest'})}
     }
-    S.raf=requestAnimationFrame(tick)
+    _lastSent=active
   }
-  S.raf=requestAnimationFrame(tick)
+}
+
+// Media Session：给锁屏/控制中心提供播放信息+控制按钮，并且是iOS/Android
+// 把这个<audio>识别为"合法后台媒体播放"、锁屏后不中断的前提条件。
+function _setupMediaSession(){
+  if(!('mediaSession' in navigator)) return
+  navigator.mediaSession.setActionHandler('play',()=>{if(!S.playing) resumePlayback()})
+  navigator.mediaSession.setActionHandler('pause',()=>{if(S.playing) pausePlayback()})
+  navigator.mediaSession.setActionHandler('previoustrack',()=>nav(-1))
+  navigator.mediaSession.setActionHandler('nexttrack',()=>nav(1))
+}
+function _updateMediaSessionMeta(){
+  if(!('mediaSession' in navigator)) return
+  navigator.mediaSession.metadata=new MediaMetadata({
+    title:document.getElementById('bookName').textContent||'',
+    artist:'第 '+(S.paraIdx+1)+' / '+S.paras.length+' 段',
+    album:'Book Reader'
+  })
+  navigator.mediaSession.playbackState='playing'
 }
 
 function clearHl(){document.querySelectorAll('.sent.hl').forEach(el=>el.classList.remove('hl'))}
